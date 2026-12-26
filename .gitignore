@@ -1,0 +1,9 @@
+# Never commit keys, certificates or server names
+*.pem
+*.p12
+*.key
+/certs/
+/config/
+peers.conf
+.env
+.DS_Store

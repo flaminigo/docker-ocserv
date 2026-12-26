@@ -1,0 +1,39 @@
+#!/bin/sh
+# Host-side helper: runs vpn-user in the container, then keeps other servers' block lists the same.
+# Usage: ./vpn-user <command> [name]     ./vpn-user sync     (./vpn-user help)
+# Optional peers.conf, one server per line:  LABEL CONTAINER SSH-ARGUMENTS...
+#   second ocserv -i /root/.ssh/id_vpn admin@vpn2.example.com
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+container=${VPN_CONTAINER:-ocserv}
+docker=${DOCKER:-docker}
+peers=${VPN_PEERS:-$here/peers.conf}
+remote_docker=${REMOTE_DOCKER:-sudo docker}
+
+sync_peers() {
+	[ -f "$peers" ] || return 0
+	list=$(mktemp); trap 'rm -f "$list"' EXIT
+	$docker exec "$container" vpn-user export-blocklist > "$list" || { echo "ERROR: cannot read the block list" >&2; return 1; }
+	users=$($docker exec "$container" vpn-user blocked-users | tr '\n' ' ')
+	bad=0
+	while read -r label name args; do
+		case $label in ''|\#*) continue ;; esac
+		# shellcheck disable=SC2086
+		if ssh -o BatchMode=yes -o ConnectTimeout=10 $args "$remote_docker exec -i $name vpn-user import-blocklist $users" < "$list" >/dev/null; then
+			[ -n "${QUIET:-}" ] || echo "$label: block list is up to date"
+		else
+			echo "WARNING: $label was NOT updated. Paused or revoked users can still connect there. Retry: $0 sync" >&2
+			bad=1
+		fi
+	done < "$peers"
+	return $bad
+}
+
+case ${1:-help} in
+	sync) sync_peers; exit $? ;;
+	pause|resume|revoke|retire|add|renew|export|enable-blocklist)
+		tty=; [ ! -t 0 ] || tty=-it
+		$docker exec $tty -e VPN_P12_PASSWORD -e VPN_YES -e USER_DAYS "$container" vpn-user "$@" || exit $?
+		case $1 in pause|resume|revoke|retire) sync_peers; exit $? ;; esac ;;
+	*) $docker exec "$container" vpn-user "$@" ;;
+esac

@@ -1,0 +1,9 @@
+.git
+.github
+examples
+tests
+contrib
+*.md
+peers.conf
+*.p12
+certs

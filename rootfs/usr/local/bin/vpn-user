@@ -1,0 +1,259 @@
+#!/bin/sh
+# Manage VPN users and their certificates. Run "vpn-user help".
+set -eu
+umask 077
+DIR=${OCSERV_DIR:-/etc/ocserv}
+CONF=$DIR/ocserv.conf
+CERTS=$DIR/certs
+BL=$DIR/blocklist           # copies of blocked public certificates: paused/ and revoked/
+CA=$CERTS/ca.pem
+CAKEY=$CERTS/ca-key.pem
+DAYS=${USER_DAYS:-3650}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+say() { echo "$*"; }
+conf_get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\{0,1\}\([^\"#]*[^\"#[:space:]]\).*/\1/p" "$CONF" | head -n 1; }
+
+usage() {
+	cat <<'EOT'
+Manage VPN users. Login is by certificate only.
+
+  vpn-user add NAME        create a user and their .p12 file
+  vpn-user list            show users, status and expiry date
+  vpn-user pause NAME      block a user now; their key is kept
+  vpn-user resume NAME     let a paused user back in with the same key
+  vpn-user revoke NAME     block a user's certificates for good
+  vpn-user renew NAME      issue a new certificate; the old one works until retired
+  vpn-user retire NAME     block the certificates that "renew" replaced
+  vpn-user export NAME     make the .p12 file again, for a new device
+  vpn-user enable-blocklist   turn on blocking for an older installation
+
+For scripts: set VPN_P12_PASSWORD, and VPN_YES=1 to skip confirmation.
+USER_DAYS sets how long new certificates last (default 3650).
+EOT
+}
+
+check_name() {
+	case ${1:-} in
+		'') die "give a user name" ;;
+		*[!A-Za-z0-9._-]*|[!A-Za-z0-9]*) die "use only letters, digits, dot, dash and underscore in a name" ;;
+	esac
+	[ "${#1}" -le 60 ] || die "the name is too long"
+}
+udir() { echo "$CERTS/user-$1"; }
+ucert() { echo "$CERTS/user-$1/user-$1-cert.pem"; }
+ukey() { echo "$CERTS/user-$1/user-$1-key.pem"; }
+need_user() { check_name "${1:-}"; [ -f "$(ucert "$1")" ] || die "no such user: $1"; }
+need_ca() { [ -r "$CAKEY" ] && [ -r "$CA" ] || die "the CA key is not here ($CAKEY). Run this on your main server."; }
+serial() { openssl x509 -in "$1" -noout -serial | cut -d= -f2; }
+expiry() { openssl x509 -in "$1" -noout -enddate | cut -d= -f2; }
+# The name ocserv sees: the certificate's UID.
+login_name() {
+	n=$(openssl x509 -in "$1" -noout -subject -nameopt multiline | sed -n 's/^ *userId *= //p' | head -n 1)
+	echo "${n:-$2}"
+}
+# Current and replaced certificates of a user.
+all_certs() { for f in "$(udir "$1")"/user-"$1"-cert.pem "$(udir "$1")"/user-"$1"-cert.*.pem; do [ ! -f "$f" ] || echo "$f"; done; }
+
+state_of() { # name certificate
+	id="$1@$(serial "$2").pem"
+	if [ -e "$BL/revoked/$id" ]; then echo revoked
+	elif [ -e "$BL/paused/$id" ]; then echo paused
+	elif ! openssl x509 -in "$2" -noout -checkend 0 >/dev/null; then echo expired
+	else echo active; fi
+}
+
+need_blocklist() {
+	CRL=$(conf_get crl)
+	[ -n "$CRL" ] || die "blocking is off in ocserv.conf. Run: vpn-user enable-blocklist"
+	need_ca
+	mkdir -p "$BL/paused" "$BL/revoked"
+}
+
+write_crl() { # writes $CRL from the blocked certificates
+	t=$(mktemp -d)
+	cat "$BL"/paused/*.pem "$BL"/revoked/*.pem > "$t/blocked.pem" 2>/dev/null || true
+	# A list past its "next update" date would lock everyone out, so make it last.
+	printf 'crl_next_update = 9999\ncrl_number = %s\n' "$(date +%s)" > "$t/crl.tmpl"
+	set -- --generate-crl --load-ca-privkey "$CAKEY" --load-ca-certificate "$CA" --template "$t/crl.tmpl" --outfile "$t/crl.pem"
+	[ ! -s "$t/blocked.pem" ] || set -- "$@" --load-certificate "$t/blocked.pem"
+	if ! certtool "$@" >"$t/log" 2>&1 || ! openssl crl -in "$t/crl.pem" -CAfile "$CA" -noout >/dev/null 2>&1; then
+		cat "$t/log" >&2; rm -rf "$t"; return 1
+	fi
+	want=$(cat "$BL"/paused/*.pem "$BL"/revoked/*.pem 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)
+	got=$(openssl crl -in "$t/crl.pem" -noout -text | grep -c 'Serial Number:' || true)
+	[ "$want" = "$got" ] || { echo "block list has $got entries, expected $want" >&2; rm -rf "$t"; return 1; }
+	chmod 644 "$t/crl.pem"
+	cp -p "$t/crl.pem" "$CRL.new" && mv "$CRL.new" "$CRL"
+	rm -rf "$t"
+}
+
+running() { occtl show status >/dev/null 2>&1; }
+reload() { ! running || occtl reload >/dev/null 2>&1 || die "the block list was saved, but the VPN did not reload. Restart the container."; }
+# Ends sessions and their reconnect cookies.
+disconnect() { ! running || occtl terminate user "$1" >/dev/null 2>&1 || true; }
+
+apply() { # run a change to the block list; undo it if the list cannot be written
+	old=$(mktemp -d); cp -a "$BL" "$old/bl"
+	if ! "$@" || ! write_crl; then
+		rm -rf "$BL"; cp -a "$old/bl" "$BL"; rm -rf "$old"
+		die "nothing was changed"
+	fi
+	rm -rf "$old"
+	reload
+}
+block() { # paused|revoked name cert...
+	st=$1 n=$2; shift 2
+	for c in "$@"; do
+		id="$n@$(serial "$c").pem"
+		[ ! -e "$BL/revoked/$id" ] || continue
+		openssl x509 -in "$c" -out "$BL/$st/$id" || return 1
+		[ "$st" = paused ] || rm -f "$BL/paused/$id"
+	done
+}
+unpause() { rm -f "$BL/paused/$1@"*.pem; }
+
+p12_password() {
+	if [ -n "${VPN_P12_PASSWORD:-}" ]; then return; fi
+	[ -t 0 ] || die "no terminal to ask for a password. Use docker exec -it, or set VPN_P12_PASSWORD."
+	trap 'stty echo' EXIT INT TERM
+	stty -echo
+	printf 'Password for the .p12 file: ' >&2; read -r VPN_P12_PASSWORD; echo >&2
+	printf 'Repeat it: ' >&2; read -r again; echo >&2
+	stty echo; trap - EXIT INT TERM
+	[ "$VPN_P12_PASSWORD" = "$again" ] || die "the passwords do not match"
+	[ -n "$VPN_P12_PASSWORD" ] || die "the password is empty"
+}
+make_p12() { # name key cert out
+	# SHA1/3DES keeps the file importable on AnyConnect devices that reject newer formats.
+	# The file protects the key only as well as its password: send them separately.
+	export VPN_P12_PASSWORD
+	openssl pkcs12 -export -inkey "$2" -in "$3" -certfile "$CA" -name "$1" -out "$4" \
+		-keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout env:VPN_P12_PASSWORD
+}
+issue() { # name folder: writes key, certificate and .p12 there
+	cat > "$2/user.tmpl" <<-EOT
+	cn = "$1"
+	unit = "Route"
+	uid = "$1"
+	expiration_days = $DAYS
+	signing_key
+	tls_www_client
+	EOT
+	certtool --generate-privkey --key-type=rsa --bits 3072 --outfile "$2/user-$1-key.pem" 2>/dev/null
+	certtool --generate-certificate --hash SHA256 --load-privkey "$2/user-$1-key.pem" --load-ca-certificate "$CA" \
+		--load-ca-privkey "$CAKEY" --template "$2/user.tmpl" --outfile "$2/user-$1-cert.pem" 2>/dev/null
+	openssl verify -CAfile "$CA" "$2/user-$1-cert.pem" >/dev/null || die "the new certificate is not valid"
+	make_p12 "$1" "$2/user-$1-key.pem" "$2/user-$1-cert.pem" "$2/user-$1.p12"
+}
+confirm() {
+	[ "${VPN_YES:-}" != 1 ] || return 0
+	[ -t 0 ] || die "confirmation needed. Use docker exec -it, or set VPN_YES=1."
+	printf '%s Type the user name to confirm: ' "$2" >&2; read -r a; [ "$a" = "$1" ] || die "cancelled"
+}
+p12_hint() { say "File: $(udir "$1")/user-$1.p12"; }
+
+cmd_add() {
+	check_name "${1:-}"; need_ca
+	[ ! -e "$(udir "$1")" ] || die "user $1 already exists. For a new device use: vpn-user export $1"
+	p12_password
+	t=$(mktemp -d "$CERTS/.new.XXXXXX"); trap 'rm -rf "$t"' EXIT
+	issue "$1" "$t"
+	mv "$t" "$(udir "$1")"; trap - EXIT
+	say "Added $1, valid until $(expiry "$(ucert "$1")")"; p12_hint "$1"
+}
+cmd_list() {
+	printf '%-24s %-9s %s\n' USER STATUS EXPIRES
+	for d in "$CERTS"/user-*/; do
+		n=$(basename "$d"); n=${n#user-}; c=$(ucert "$n"); [ -f "$c" ] || continue
+		extra=
+		for f in $(all_certs "$n"); do [ "$f" = "$c" ] || [ "$(state_of "$n" "$f")" != active ] || extra=" (an older certificate also works)"; done
+		printf '%-24s %-9s %s%s\n' "$n" "$(state_of "$n" "$c")" "$(expiry "$c")" "$extra"
+	done
+}
+cmd_pause() {
+	need_user "${1:-}"; need_blocklist
+	apply block paused "$1" $(all_certs "$1"); disconnect "$(login_name "$(ucert "$1")" "$1")"
+	say "Paused $1. Their key is kept: vpn-user resume $1"
+}
+cmd_resume() {
+	need_user "${1:-}"; need_blocklist
+	[ "$(state_of "$1" "$(ucert "$1")")" = paused ] || die "$1 is not paused"
+	apply unpause "$1"; say "Resumed $1"
+}
+cmd_revoke() {
+	need_user "${1:-}"; need_blocklist; confirm "$1" "This blocks $1's certificates for good."
+	apply block revoked "$1" $(all_certs "$1"); disconnect "$(login_name "$(ucert "$1")" "$1")"
+	say "Revoked $1. To give them access again: vpn-user renew $1"
+}
+cmd_renew() {
+	need_user "${1:-}"; need_ca
+	c=$(ucert "$1"); k=$(ukey "$1"); d=$(udir "$1"); s=$(serial "$c")
+	[ "$(state_of "$1" "$c")" != paused ] || die "$1 is paused. Resume them first."
+	p12_password
+	t=$(mktemp -d "$CERTS/.new.XXXXXX"); trap 'rm -rf "$t"' EXIT
+	issue "$1" "$t"
+	# Keep the replaced files; nothing is deleted.
+	mv "$c" "$d/user-$1-cert.$s.pem"
+	[ ! -f "$k" ] || mv "$k" "$d/user-$1-key.$s.pem"
+	[ ! -f "$d/user-$1.p12" ] || mv "$d/user-$1.p12" "$d/user-$1.$s.p12"
+	mv "$t/user-$1-key.pem" "$t/user-$1-cert.pem" "$t/user-$1.p12" "$d/"
+	say "Renewed $1, valid until $(expiry "$c")"; p12_hint "$1"
+	say "The old certificate still works unless it was revoked. Once the new file is installed: vpn-user retire $1"
+}
+cmd_retire() {
+	need_user "${1:-}"; need_blocklist
+	set -- "$1" $(all_certs "$1" | grep -vxF "$(ucert "$1")" || true)
+	[ $# -gt 1 ] || die "$1 has no replaced certificates"
+	apply block revoked "$@"; disconnect "$(login_name "$(ucert "$1")" "$1")"
+	say "Retired $1's older certificates. They reconnect with the new one."
+}
+cmd_export() {
+	need_user "${1:-}"; [ -f "$(ukey "$1")" ] || die "$1's private key is not stored here. Use: vpn-user renew $1"
+	p12_password; d=$(udir "$1")
+	make_p12 "$1" "$(ukey "$1")" "$(ucert "$1")" "$d/.new.p12"; mv "$d/.new.p12" "$d/user-$1.p12"
+	say "Exported $1"; p12_hint "$1"
+}
+cmd_init_blocklist() { need_blocklist; [ -e "$CRL" ] || write_crl || die "could not create the block list"; }
+cmd_enable_blocklist() {
+	need_ca
+	if [ -z "$(conf_get crl)" ]; then
+		grep -q '^[[:space:]]*ca-cert[[:space:]]*=' "$CONF" || die "no ca-cert line in ocserv.conf"
+		CRL=$DIR/crl.pem; mkdir -p "$BL/paused" "$BL/revoked"
+		write_crl || die "could not create the block list"
+		cp -p "$CONF" "$CONF.before-blocklist"
+		awk -v line="crl = $CRL" '{ print } !done && /^[[:space:]]*ca-cert[[:space:]]*=/ { print line; done = 1 }' \
+			"$CONF.before-blocklist" > "$CONF"
+		if [ "$(conf_get crl)" != "$CRL" ]; then cat "$CONF.before-blocklist" > "$CONF"; die "could not change ocserv.conf"; fi
+		say "Blocking is on. Restart the container to use it. Previous settings: $CONF.before-blocklist"
+	else
+		cmd_init_blocklist; say "Blocking is already on"
+	fi
+}
+# Used by the host-side wrapper to keep a second server's block list the same.
+cmd_blocked_users() { for d in "$CERTS"/user-*/; do n=$(basename "$d"); n=${n#user-}; c=$(ucert "$n"); [ -f "$c" ] || continue
+	case $(state_of "$n" "$c") in paused|revoked) login_name "$c" "$n" ;; esac; done; }
+cmd_export_blocklist() { CRL=$(conf_get crl); [ -r "$CRL" ] || die "no block list"; cat "$CRL"; }
+crl_number() { openssl crl -in "$1" -noout -crlnumber | sed 's/.*=//; s/^0x//'; }
+cmd_import_blocklist() { # reads the list on standard input; arguments: users to disconnect
+	CRL=$(conf_get crl); [ -n "$CRL" ] || die "blocking is off in ocserv.conf (no crl line)"
+	t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; cat > "$t/crl.pem"
+	openssl crl -in "$t/crl.pem" -CAfile "$CA" -noout 2>&1 | grep -q 'verify OK' || die "this block list is not signed by this server's CA"
+	if [ -s "$CRL" ]; then
+		a=$(crl_number "$CRL"); b=$(crl_number "$t/crl.pem")
+		[ $((0x$b)) -ge $((0x$a)) ] || die "this block list is older than the current one"
+	fi
+	chmod 644 "$t/crl.pem"; cp -p "$t/crl.pem" "$CRL.new"; mv "$CRL.new" "$CRL"
+	reload; for n in "$@"; do check_name "$n"; disconnect "$n"; done
+	say "Block list updated"
+}
+
+cmd=${1:-help}; [ $# -eq 0 ] || shift
+case $cmd in
+	help|-h|--help) usage; exit 0 ;;
+	add|list|pause|resume|revoke|renew|retire|export|init-blocklist|enable-blocklist|blocked-users|export-blocklist|import-blocklist) ;;
+	*) usage >&2; die "unknown command: $cmd" ;;
+esac
+[ -r "$CONF" ] || die "no $CONF"
+exec 9>"$DIR/.vpn-user.lock"; flock 9 || die "cannot lock $DIR"
+"cmd_$(echo "$cmd" | tr - _)" "$@"

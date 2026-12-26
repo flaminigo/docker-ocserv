@@ -1,0 +1,3 @@
+# Other servers that share this server's CA. One per line:
+# LABEL  CONTAINER  SSH-ARGUMENTS...
+#second   ocserv     -i /root/.ssh/id_vpn admin@vpn2.example.com

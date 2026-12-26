@@ -1,0 +1,2 @@
+# Names are checked to contain no spaces, so splitting command output is intended.
+disable=SC2046

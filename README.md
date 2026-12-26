@@ -1,152 +1,141 @@
 # docker-ocserv
 
-docker-ocserv is an OpenConnect VPN Server boxed in a Docker image built by [Tommy Lau](mailto:tommy@gen-new.com).
+An [OpenConnect VPN server](https://ocserv.openconnect-vpn.net/) in a small Docker image. It works with
+Cisco AnyConnect / Secure Client and OpenConnect, on ARM and Intel servers.
 
-## Update on Aug 31, 2017
+- **Certificate login only.** There are no passwords to guess and no test user.
+- **One command to manage users:** add, pause, resume, revoke, renew.
+- **Your keys are safe.** A CA is created only when no key exists. Existing keys are never replaced.
+- ocserv 1.6.1 on Alpine, built from source after checking its signature.
 
-Update to version 0.11.8 and use Alpine 3.6 as base image
+## Quick start
 
-## Update on July 20,2016
-
-You can login with two group (`Route`/`ALL`) from now on.
-`Route` group means you can access China Mainland website directly and other connection will be protected by OpenConnect VPN
-`All` group means all of connection will be protected by OpenConnect VPN 
-
-## Update on July 16, 2016
-
-Thanks for [@sempr](https://github.com/sempr)'s contribution and suggestion, from now on, the [Alpine Linux](https://hub.docker.com/_/alpine/) will be used as the base image. The docker image size has been dramatically reduced from around 150MB to only 20MB.
-
-> NOTICE: You have to use Docker version 1.9.0 or later to support Alpine, DO NOT UPDATE the image if your Docker version is older than 1.9.0
-
-
-
-## What is OpenConnect Server?
-
-[OpenConnect server (ocserv)](http://www.infradead.org/ocserv/) is an SSL VPN server. It implements the OpenConnect SSL VPN protocol, and has also (currently experimental) compatibility with clients using the [AnyConnect SSL VPN](http://www.cisco.com/c/en/us/support/security/anyconnect-vpn-client/tsd-products-support-series-home.html) protocol.
-
-## How to use this image
-
-Get the docker image by running the following commands:
+You need Docker with Compose, and a server name (or IP address) that points to your server.
 
 ```bash
-docker pull tommylau/ocserv
+git clone https://github.com/flaminigo/docker-ocserv.git
+cd docker-ocserv
+echo "SRV_CN=vpn.example.com" > .env      # your server's name
+docker compose up -d --build
+./vpn-user add alice                      # asks for a password for alice's key file
+docker cp ocserv:/etc/ocserv/certs/user-alice/user-alice.p12 .
 ```
 
-Start an ocserv instance:
+Open TCP and UDP port 443 in your firewall. To use another port, add `VPN_PORT=995` to `.env`.
+If `docker` needs `sudo`, run `DOCKER="sudo docker" ./vpn-user ...`.
+
+Set `SRV_CN` before the first start: it is written into the server certificate.
+
+## Connect
+
+Send the `.p12` file and its password to the user **separately**, then delete your copy.
+
+**Cisco AnyConnect / Secure Client**
+1. Import the `.p12` file. Windows and macOS: open it. iPhone and Android: import it in the app, under certificates.
+2. Add a connection to `vpn.example.com`, or `vpn.example.com:995` for another port.
+3. On a phone, choose the imported certificate for that connection. Then connect.
+
+**OpenConnect:** `sudo openconnect -c alice.p12 https://vpn.example.com`
+
+With the certificate made on first start, apps warn that the server is untrusted. To avoid that,
+use a certificate from Let's Encrypt (below).
+
+## Manage users
+
+| Command | What it does |
+|---|---|
+| `./vpn-user add NAME` | Create a user and their `.p12` file |
+| `./vpn-user list` | Show users, status and expiry date |
+| `./vpn-user pause NAME` | Block a user and end their session. Their key is kept |
+| `./vpn-user resume NAME` | Let a paused user back in with the same key |
+| `./vpn-user revoke NAME` | Block a user's certificates for good, for example after losing a device |
+| `./vpn-user renew NAME` | Issue a new certificate. The old one works until you retire it |
+| `./vpn-user retire NAME` | Block the certificates that `renew` replaced |
+| `./vpn-user export NAME` | Make the `.p12` file again, for a new device |
+
+`renew` also gives a revoked user access again, with a new key.
+
+## Settings
+
+Everything is in the `ocserv-config` volume, mounted at `/etc/ocserv`:
+
+| Path | Content |
+|---|---|
+| `ocserv.conf` | Server settings. Restart the container after a change |
+| `certs/` | CA, server and user certificates and keys |
+| `blocklist/`, `crl.pem` | Paused and revoked certificates |
+
+First-start options: `SRV_CN`, `CA_CN`, `CA_ORG`, `SRV_ORG`, `CA_DAYS`, `SRV_DAYS`.
+For routes that bypass the VPN, see [examples/routes](examples/routes).
+
+### Use a Let's Encrypt certificate
+
+Mount `/etc/letsencrypt:/etc/letsencrypt:ro` and set in `ocserv.conf`:
+
+```
+server-cert = /etc/letsencrypt/live/vpn.example.com/fullchain.pem
+server-key = /etc/letsencrypt/live/vpn.example.com/privkey.pem
+```
+
+Do not change `ca-cert`: it is what your users' keys are checked against. Restart the container
+after each renewal.
+
+## Back up
+
+**`certs/ca-key.pem` cannot be replaced.** If you lose it you cannot add or block users. Anyone who
+copies it can create users. Keep an encrypted copy off the server.
 
 ```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -d tommylau/ocserv
+docker run --rm --volumes-from ocserv alpine tar -czf - -C /etc/ocserv . > ocserv-backup.tar.gz
+chmod 600 ocserv-backup.tar.gz
 ```
 
-This will start an instance with the a test user named `test` and password is also `test`.
+## Upgrade from an older version
 
-### Environment Variables
+Existing CA, server and user keys keep working. Users change nothing.
 
-All the variables to this image is optional, which means you don't have to type in any environment variables, and you can have a OpenConnect Server out of the box! However, if you like to config the ocserv the way you like it, here's what you wanna know.
+1. Back up your volume, as above.
+2. Point your existing volume and ports at the new image, and start it.
+3. Turn on blocking, which older versions did not have, then restart:
+   ```bash
+   ./vpn-user enable-blocklist
+   docker restart ocserv
+   ```
 
-`CA_CN`, this is the common name used to generate the CA(Certificate Authority).
+If your `ocserv.conf` uses password login (`auth = "plain[...]"`), change it to
+`auth = "certificate"` once every user has a certificate.
 
-`CA_ORG`, this is the organization name used to generate the CA.
+`add_cert.sh` and `revoke_cert.sh` are replaced by `vpn-user`, which recognizes the users they made.
 
-`CA_DAYS`, this is the expiration days used to generate the CA.
+## Two servers with the same users
 
-`SRV_CN`, this is the common name used to generate the server certification.
+Manage users on one server only. Copy `peers.conf.example` to `peers.conf` and list the others.
+After each pause, resume, revoke or retire, the block list is copied to them. If one cannot be
+reached you get a warning, because blocked users can still connect there. Retry automatically with cron:
 
-`SRV_ORG`, this is the organization name used to generate the server certification.
-
-`SRV_DAYS`, this is the expiration days used to generate the server certification.
-
-`NO_TEST_USER`, while this variable is set to not empty, the `test` user will not be created. You have to create your own user with password. The default value is to create `test` user with password `test`.
-
-The default values of the above environment variables:
-
-|   Variable   |     Default     |
-|:------------:|:---------------:|
-|  **CA_CN**   |      VPN CA     |
-|  **CA_ORG**  |     Big Corp    |
-| **CA_DAYS**  |       9999      |
-|  **SRV_CN**  | www.example.com |
-| **SRV_ORG**  |    My Company   |
-| **SRV_DAYS** |       9999      |
-
-### Running examples
-
-Start an instance out of the box with username `test` and password `test`
-
-```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -d tommylau/ocserv
+```
+*/5 * * * * root QUIET=1 /path/to/docker-ocserv/vpn-user sync
 ```
 
-Start an instance with server name `my.test.com`, `My Test` and `365` days
+New and renewed users need no copying when both servers use the same `ca.pem`. The other servers
+do not need `ca-key.pem`.
 
-```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -e SRV_CN=my.test.com -e SRV_ORG="My Test" -e SRV_DAYS=365 -d tommylau/ocserv
-```
+## When it does not start
 
-Start an instance with CA name `My CA`, `My Corp` and `3650` days
+`docker logs ocserv` says what is wrong.
 
-```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -e CA_CN="My CA" -e CA_ORG="My Corp" -e CA_DAYS=3650 -d tommylau/ocserv
-```
+| Message | Fix |
+|---|---|
+| `missing certificate files` | Restore the named files, or correct the path in `ocserv.conf`. Nothing was changed |
+| `cannot set firewall rules` | Add `cap_add: [NET_ADMIN]` |
+| `IP forwarding is off` | Add `sysctls: [net.ipv4.ip_forward=1]` |
+| `no /dev/net/tun` | Add `devices: [/dev/net/tun]` |
 
-A totally customized instance with both CA and server certification
+## Development
 
-```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -e CA_CN="My CA" -e CA_ORG="My Corp" -e CA_DAYS=3650 -e SRV_CN=my.test.com -e SRV_ORG="My Test" -e SRV_DAYS=365 -d tommylau/ocserv
-```
+`tests/run.sh` builds throwaway keys and tests logins, user management and upgrades with real
+connections. GitHub runs it for every change, on ARM and Intel.
 
-Start an instance as above but without test user
+## Credits
 
-```bash
-docker run --name ocserv --privileged -p 443:443 -p 443:443/udp -e CA_CN="My CA" -e CA_ORG="My Corp" -e CA_DAYS=3650 -e SRV_CN=my.test.com -e SRV_ORG="My Test" -e SRV_DAYS=365 -e NO_TEST_USER=1 -v /some/path/to/ocpasswd:/etc/ocserv/ocpasswd -d tommylau/ocserv
-```
-
-**WARNING:** The ocserv requires the ocpasswd file to start, if `NO_TEST_USER=1` is provided, there will be no ocpasswd created, which will stop the container immediately after start it. You must specific a ocpasswd file pointed to `/etc/ocserv/ocpasswd` by using the volume argument `-v` by docker as demonstrated above.
-
-### User operations
-
-All the users opertaions happened while the container is running. If you used a different container name other than `ocserv`, then you have to change the container name accordingly.
-
-#### Add user
-
-If say, you want to create a user named `tommy`, type the following command
-
-```bash
-docker exec -ti ocserv ocpasswd -c /etc/ocserv/ocpasswd -g "Route,All" tommy
-Enter password:
-Re-enter password:
-```
-
-When prompt for password, type the password twice, then you will have the user with the password you want.
-
->`-g "Route,ALL"` means add user `tommy` to group `Route` and group `All`
-
-#### Delete user
-
-Delete user is similar to add user, just add another argument `-d` to the command line
-
-```bash
-docker exec -ti ocserv ocpasswd -c /etc/ocserv/ocpasswd -d test
-```
-
-The above command will delete the default user `test`, if you start the instance without using environment variable `NO_TEST_USER`.
-
-#### Change password
-
-Change password is exactly the same command as add user, please refer to the command mentioned above.
-
-#### Docker composer
-
-```bash
-docker-compose up -d ocserv
-```
-
-The above command composed the container.
-
-#### Add client certification
-
-```bash
-add_cert.sh [username] [encryption password]
-```
-
-Use the script above to generate client certification. 
+Based on [TommyLau/docker-ocserv](https://github.com/TommyLau/docker-ocserv).

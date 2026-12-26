@@ -1,83 +1,48 @@
-FROM alpine:3.7
+# syntax=docker/dockerfile:1
+ARG ALPINE_VERSION=3.25
 
-MAINTAINER Tommy Lau <tommy@gen-new.com>
+FROM alpine:${ALPINE_VERSION} AS build
+ARG OCSERV_VERSION=1.6.1
+ARG OCSERV_SHA256=a4d9952852e6db7b2607af9187d34ce5559a4bf21873826a876a1c71ba6fa2af
+# Release key named on https://www.infradead.org/ocserv/download.html (96865171)
+ARG OCSERV_SIGNER=1F42418905D8206AA754CCDC29EE58B996865171
+RUN apk add --no-cache build-base curl gnupg gperf gnutls-dev libev-dev libnl3-dev \
+      libseccomp-dev linux-headers lz4-dev meson nettle-dev pkgconf protobuf-c-dev \
+      readline-dev talloc-dev xz
+COPY keys/ocserv-release.asc /tmp/ocserv-release.asc
+WORKDIR /src
+RUN set -eux; \
+    f="ocserv-${OCSERV_VERSION}.tar.xz"; \
+    for base in https://www.infradead.org/ocserv/download ftp://ftp.infradead.org/pub/ocserv; do \
+      if curl -fsSL --retry 2 --connect-timeout 20 -o "$f" "$base/$f" \
+        && curl -fsSL --retry 2 --connect-timeout 20 -o "$f.sig" "$base/$f.sig"; then break; fi; \
+    done; \
+    echo "${OCSERV_SHA256}  $f" | sha256sum -c -; \
+    gpg --batch --homedir "$(mktemp -d)" --dearmor -o /tmp/release.gpg /tmp/ocserv-release.asc; \
+    timeout 60 gpgv --keyring /tmp/release.gpg --status-fd 1 "$f.sig" "$f" > /tmp/verify.log; \
+    grep "^\[GNUPG:\] VALIDSIG .*${OCSERV_SIGNER}" /tmp/verify.log; \
+    tar -xf "$f" --strip-components=1
+RUN set -eux; \
+    meson setup build --prefix=/usr --sysconfdir=/etc --buildtype=release \
+      -Dtests=false -Dpam=disabled -Dradius=disabled -Dgssapi=disabled -Dliboath=disabled \
+      -Dmaxmind=disabled -Dsystemd=disabled -Dutmp=disabled -Dlibwrap=disabled \
+      -Dassume-glibc=false -Dlocal-protobuf=false -Dlibnl=enabled -Dlz4=enabled -Dseccomp=enabled \
+      -Danyconnect-compat=enabled -Dpager=; \
+    ninja -C build -j 2; \
+    DESTDIR=/out ninja -C build install; \
+    rm -rf /out/usr/share/man /out/usr/share/doc
 
-ENV OC_VERSION=0.12.1
-
-RUN buildDeps=" \
-		curl \
-		g++ \
-		gnutls-dev \
-		gpgme \
-		libev-dev \
-		libnl3-dev \
-		libseccomp-dev \
-		linux-headers \
-		linux-pam-dev \
-		lz4-dev \
-		make \
-		readline-dev \
-		tar \
-		xz \
-	"; \
-	set -x \
-	&& apk add --update --virtual .build-deps $buildDeps \
-	&& curl -SL "ftp://ftp.infradead.org/pub/ocserv/ocserv-$OC_VERSION.tar.xz" -o ocserv.tar.xz \
-	&& curl -SL "ftp://ftp.infradead.org/pub/ocserv/ocserv-$OC_VERSION.tar.xz.sig" -o ocserv.tar.xz.sig \
-#	&& gpg --keyserver pgp.mit.edu --recv-key 7F343FA7 \
-#	&& gpg --keyserver pgp.mit.edu --recv-key 96865171 \
-#	&& gpg --verify ocserv.tar.xz.sig \
-	&& mkdir -p /usr/src/ocserv \
-	&& tar -xf ocserv.tar.xz -C /usr/src/ocserv --strip-components=1 \
-	&& rm ocserv.tar.xz* \
-	&& cd /usr/src/ocserv \
-	&& ./configure \
-	&& make \
-	&& make install \
-	&& mkdir -p /etc/ocserv \
-	&& cp /usr/src/ocserv/doc/sample.config /etc/ocserv/ocserv.conf \
-	&& cd / \
-	&& rm -fr /usr/src/ocserv \
-	&& runDeps="$( \
-		scanelf --needed --nobanner /usr/local/sbin/ocserv \
-			| awk '{ gsub(/,/, "\nso:", $2); print "so:" $2 }' \
-			| xargs -r apk info --installed \
-			| sort -u \
-		)" \
-	&& apk add --virtual .run-deps $runDeps openssl gnutls-utils iptables libnl3 readline bash \
-	&& apk del .build-deps \
-	&& rm -rf /var/cache/apk/*
-
-# Setup config
-COPY groupinfo.txt /tmp/
-RUN set -x \
-	&& sed -i 's/\.\/sample\.passwd/\/etc\/ocserv\/ocpasswd/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/\(max-same-clients = \)2/\110/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/\.\.\/tests/\/etc\/ocserv/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/#\(compression.*\)/\1/' /etc/ocserv/ocserv.conf \
-	&& sed -i '/^ipv4-network = /{s/192.168.1.0/192.168.99.0/}' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/192.168.1.2/8.8.8.8/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/^route/#route/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/^no-route/#no-route/' /etc/ocserv/ocserv.conf \
-#	&& sed -i 's/#enable-auth = "certificate"/enable-auth = "certificate"/' /etc/ocserv/ocserv.conf \
-	&& sed -i 's/\(^cookie-timeout = \)300/\186400/' /etc/ocserv/ocserv.conf \
-	&& sed -i '/\[vhost:www.example.com\]/,$d' /etc/ocserv/ocserv.conf \
-#	&& sed -i 's|^[# \t]*\(crl = \).*|\1/etc/ocserv/crl.pem|'  /etc/ocserv/ocserv.conf \
-	&& mkdir -p /etc/ocserv/config-per-group \
-	&& cat /tmp/groupinfo.txt >> /etc/ocserv/ocserv.conf \
-	&& rm -fr /tmp/cn-no-route.txt \
-	&& rm -fr /tmp/groupinfo.txt
-
-WORKDIR /etc/ocserv
-
-COPY All /etc/ocserv/config-per-group/All
-COPY cn-no-route.txt /etc/ocserv/config-per-group/Route
-
-COPY docker-entrypoint.sh /entrypoint.sh
-COPY ocservauto.sh /etc/ocserv/ocservauto.sh
-COPY add_cert.sh /etc/ocserv/add_cert.sh
-
-ENTRYPOINT ["/entrypoint.sh"]
-
-EXPOSE 443
+FROM alpine:${ALPINE_VERSION}
+LABEL org.opencontainers.image.title="docker-ocserv" \
+      org.opencontainers.image.description="OpenConnect / Cisco AnyConnect VPN server with certificate login" \
+      org.opencontainers.image.source="https://github.com/flaminigo/docker-ocserv"
+RUN apk add --no-cache gnutls gnutls-utils iptables libev libnl3 libseccomp lz4-libs nettle \
+      openssl protobuf-c readline talloc
+COPY --from=build /out/ /
+COPY rootfs/ /
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/vpn-user && ocserv --version
+EXPOSE 443/tcp 443/udp
+VOLUME /etc/ocserv
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD occtl show status >/dev/null 2>&1 || exit 1
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["ocserv", "-c", "/etc/ocserv/ocserv.conf", "-f"]

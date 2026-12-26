@@ -1,0 +1,21 @@
+name: test
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning vpn-user tests/run.sh rootfs/usr/local/bin/*
+      - run: docker build -t docker-ocserv:1.6.1 .
+      - run: tests/run.sh docker-ocserv:1.6.1

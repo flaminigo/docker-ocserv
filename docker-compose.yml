@@ -1,107 +1,26 @@
-version: '3.0'
 services:
-
   ocserv:
-    image: flaminigo/ocserv-github
-    restart: always
-    container_name: ocserv-github
-    privileged: true
-    hostname: www.example.com
+    build: .
+    image: docker-ocserv:1.6.1
+    container_name: "${VPN_CONTAINER:-ocserv}"
+    restart: unless-stopped
     ports:
-      - 995:443/udp
-      - 995:443
+      - "${VPN_PORT:-443}:443/tcp"
+      - "${VPN_PORT:-443}:443/udp"
+    environment:
+      # Only used on the very first start, to create the CA and server certificate.
+      SRV_CN: "${SRV_CN:-vpn.example.com}"
+      CA_CN: "${CA_CN:-VPN CA}"
     volumes:
       - ocserv-config:/etc/ocserv
-      - /etc/letsencrypt:/etc/letsencrypt
-    environment:
-      - CA_CN=VPN CA
-      - CA_ORG=Big Corp
-      - CA_DAYS=9999
-      - SRV_CN=www.example.com
-      - SRV_ORG=My Company
-      - SRV_DAYS=9999
-    networks:
-      vpn-share:
-        ipv4_address: 172.16.238.10
-
-
-  ad-blocker:
-    image: oznu/dns-ad-blocker
-    restart: always
-    container_name: ad-blocker
-    #ports:
-    #  - 53:53/tcp
-    #  - 53:53/udp
-    volumes:
-      - ad-blocker-config:/config
-    environment:
-      - NS1=1.1.1.1
-      - NS2=1.0.0.1
-      - AUTO_UPDATE=1
-      - DNSCRYPT=1
-    networks:
-      vpn-share:
-        ipv4_address: 172.16.238.22
-
-  pi-hole:
-    image: pihole/pihole:latest
-    restart: always
-    container_name: pi-hole
-    ports:
-      - 53:53/tcp
-      - 53:53/udp
-    environment:
-      TZ: 'America/Chicago'
-    volumes:
-      - pihole-etc:/etc/pihole
-      - pihole-dnsmasq:/etc/dnsmasq.d
-    dns:
-      - 127.0.0.1
-      - 1.1.1.1
-    networks:
-      vpn-share:
-        ipv4_address: 172.16.238.11
-
-  ikev2-vpn:
-    image: flaminigo/ike
-    restart: always
-    container_name: ikev2-vpn
-    privileged: true
-    ports:
-      - 500:500/udp
-      - 4500:4500/udp
-    networks:
-      vpn-share:
-        ipv4_address: 172.16.238.12
-
-  radius:
-    image: flaminigo/radius
-    restart: always
-    container_name: radius
-    ports:
-      - 1812:1812/udp
-      - 1813:1813/udp
-    networks:
-      vpn-share:
-        ipv4_address: 172.16.238.15
-    volumes:
-      - radius-cfg:/opt/etc/raddb
-      - /etc/letsencrypt:/etc/letsencrypt
+    devices:
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv4.ip_forward=1
+    security_opt:
+      - no-new-privileges
 
 volumes:
   ocserv-config:
-    driver: local
-  radius-cfg:
-    driver: local
-  ad-blocker-config:
-    driver: local
-  pihole-etc:
-  pihole-dnsmasq:
-
-networks:
-    vpn-share:
-        driver: bridge
-        ipam:
-            driver: default
-            config:
-                - subnet: 172.16.238.0/24
